@@ -57,6 +57,7 @@
  * @property {number} year_began
  * @property {SeriesTypeSummary} series_type
  * @property {Genre[]} genres
+ * @property {string} [language] Two-letter language code, e.g. `en`.
  */
 
 /**
