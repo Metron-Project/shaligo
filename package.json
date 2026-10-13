@@ -22,6 +22,7 @@
   "scripts": {
     "test": "node --test test/*.test.js",
     "build:types": "tsc",
+    "prepare": "npm run build:types",
     "docs": "typedoc",
     "prepublishOnly": "npm run build:types && npm test"
   },
