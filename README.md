@@ -94,6 +94,8 @@ const client = new MetronClient({
 });
 ```
 
+`onThrottle` is informational only: the client doesn't wait for it, and any error it throws (or promise rejection it returns) is ignored rather than failing the request.
+
 ### Inspecting requests and raw responses
 
 Pass `onResponse` to see the exact URL requested and the raw `fetch` `Response` for every request the client makes, including paginated follow-ups. The response is a clone, so reading its body doesn't interfere with the client. It also fires for 429s that get retried and for non-2xx responses (`attempt` is zero-based and increments on retries):
@@ -106,6 +108,8 @@ const client = new MetronClient({
   },
 });
 ```
+
+Read the clone's body, or cancel it with `response.body?.cancel()` if you don't need it, so an unread clone isn't left holding its buffered body until it's garbage-collected. Don't `await` that cancel: on Node's `fetch`, cancelling a cloned body can return a promise that never settles. The client awaits the hook, and errors from it fail the request; the request's `signal` also cuts that await short, so a slow hook can still be aborted.
 
 ### Short-lived clients
 

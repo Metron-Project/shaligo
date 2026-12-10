@@ -24,7 +24,7 @@
     "build:types": "tsc",
     "prepare": "npm run build:types",
     "docs": "typedoc",
-    "prepublishOnly": "npm run build:types && npm test"
+    "prepublishOnly": "npm test"
   },
   "engines": {
     "node": ">=18"

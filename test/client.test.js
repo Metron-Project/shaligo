@@ -181,6 +181,67 @@ test('onThrottle fires with reason "proactive" before a request that would excee
   assert.ok(calls[0].url.includes('/api/retrieve/5/'));
 });
 
+test('a throwing synchronous onThrottle hook does not fail a request that recovers after the wait', async () => {
+  const client = new MetronClient({
+    token: 't',
+    baseUrl: ctx.baseUrl,
+    onThrottle: () => {
+      throw new Error('broken hook');
+    },
+  });
+  flakyCalls = 0;
+  const data = await client.request('/api/flaky/');
+  assert.deepEqual(data.results, []);
+});
+
+test('a rejecting async onThrottle hook neither fails the request nor leaves an unhandled rejection', async () => {
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    const client = new MetronClient({
+      token: 't',
+      baseUrl: ctx.baseUrl,
+      onThrottle: async () => {
+        throw new Error('broken async hook');
+      },
+    });
+    await client.request('/api/exhausted/', { resetIn: 1 });
+    await client.request('/api/retrieve/5/');
+    // Give any unhandled rejection a turn of the event loop to surface.
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(unhandled, []);
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
+});
+
+test('proactive onThrottle reports the counter actually driving the wait, not an expired one', async () => {
+  const calls = [];
+  const now = Date.now();
+  const client = new MetronClient({
+    token: 't',
+    baseUrl: ctx.baseUrl,
+    onThrottle: (info) => calls.push(info),
+    rateLimitStatus: {
+      sustained: { limit: 5000, remaining: 0, resetAt: new Date(now - 1000) },
+      burst: { limit: 20, remaining: 0, resetAt: new Date(now + 1000) },
+    },
+  });
+  await client.request('/api/retrieve/5/');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].limitType, 'burst');
+});
+
+test('signal aborts a hung onResponse hook', async () => {
+  const client = new MetronClient({ token: 't', baseUrl: ctx.baseUrl, onResponse: () => new Promise(() => {}) });
+  const controller = new AbortController();
+  setTimeout(() => controller.abort(), 100);
+  const start = Date.now();
+  await assert.rejects(() => client.request('/api/retrieve/5/', {}, { signal: controller.signal }), { name: 'AbortError' });
+  assert.ok(Date.now() - start < 1000);
+});
+
 test('onResponse receives the requested URL and a readable raw response', async () => {
   const calls = [];
   const client = new MetronClient({

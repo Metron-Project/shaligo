@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { sleep } from '../src/util.js';
+import { abortable, sleep } from '../src/util.js';
 
 test('sleep() resolves after roughly the given delay when there is no signal', async () => {
   const start = Date.now();
@@ -26,4 +26,34 @@ test('sleep() rejects as soon as the signal aborts mid-wait, without waiting out
   await assert.rejects(() => sleep(10_000, controller.signal), { name: 'AbortError' });
   const elapsed = Date.now() - start;
   assert.ok(elapsed < 500, `expected the abort to cut the wait short, got ${elapsed}ms`);
+});
+
+test('abortable() settles like the wrapped promise when the signal never aborts', async () => {
+  const controller = new AbortController();
+  assert.equal(await abortable(Promise.resolve(42), controller.signal), 42);
+  await assert.rejects(() => abortable(Promise.reject(new Error('boom')), controller.signal), /boom/);
+});
+
+test('abortable() rejects with AbortError as soon as the signal aborts, and swallows a later rejection', async () => {
+  const controller = new AbortController();
+  let rejectLater;
+  const pending = new Promise((_, reject) => {
+    rejectLater = reject;
+  });
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    setTimeout(() => controller.abort(), 10);
+    await assert.rejects(() => abortable(pending, controller.signal), { name: 'AbortError' });
+    rejectLater(new Error('late'));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(unhandled, []);
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
+});
+
+test('abortable() rejects immediately for an already-aborted signal', async () => {
+  await assert.rejects(() => abortable(new Promise(() => {}), AbortSignal.abort()), { name: 'AbortError' });
 });
