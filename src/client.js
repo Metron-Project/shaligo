@@ -25,7 +25,7 @@ const DEFAULT_BASE_URL = 'https://metron.cloud';
 
 /**
  * @typedef {object} OnThrottleInfo
- * @property {'proactive'|'retry'} reason - `'proactive'` when a prior response already showed the limit exhausted and this wait happens before the request is even sent; `'retry'` when this request itself just got a 429.
+ * @property {'proactive'|'retry'} reason - `'proactive'` when this request has not been sent yet and must wait first: an earlier response showed a counter exhausted, or another request on this client got a 429 whose `Retry-After` has not passed. `'retry'` when this request itself just got a 429 and is waiting out its `Retry-After`.
  * @property {number} waitMs - How long the client is about to sleep.
  * @property {string} url - The request URL being waited on.
  * @property {number} [attempt] - The retry attempt number that got the 429; only present for `reason: 'retry'`.
@@ -52,7 +52,7 @@ const DEFAULT_BASE_URL = 'https://metron.cloud';
  * @property {string} token - Knox API token, generated from your account settings at metron.cloud.
  * @property {string} [baseUrl] - Override for testing against a different host.
  * @property {string} [userAgent]
- * @property {boolean} [autoThrottle] - Proactively pause before a request would exceed the tracked rate limit. Default true.
+ * @property {boolean} [autoThrottle] - Proactively pause before a request would exceed the tracked rate limit. Default true. Turning it off skips only the counter-based wait: requests still go out one at a time, and a 429's `Retry-After` is still waited out before this client sends anything else.
  * @property {number} [maxRetries] - Max retries on a 429 response before throwing MetronRateLimitError. Default 3.
  * @property {RateLimitStatus} [rateLimitStatus] - Previously-captured counters (from `getRateLimitStatus()`) to seed this client with. A fresh client otherwise starts with no rate-limit history, so `autoThrottle` can't help until its first response — this lets a caller that creates a short-lived `MetronClient` per request (rather than keeping one alive) persist the counters between calls and still throttle proactively instead of finding the limit by hitting it.
  * @property {OnThrottleCallback} [onThrottle] - Called immediately before the client sleeps for a rate limit, proactively or after a 429. A wait like this can run from seconds to minutes with nothing else observable happening — this is the hook for logging/UI feedback so it doesn't look indistinguishable from a hang. Purely informational: the client does not await it, and anything it throws (or an async hook rejects with) is ignored, so it can never fail the request.
@@ -62,6 +62,14 @@ const DEFAULT_BASE_URL = 'https://metron.cloud';
 // Client for the read-only (list/retrieve) surface of the Metron API,
 // authenticating with a Knox API token and honoring the rate-limit scheme
 // described at https://github.com/Metron-Project/metron/blob/master/api/RATELIMIT.md
+//
+// A client sends one request at a time, however many callers use it at once.
+// The rate-limit counters only describe the API's state as of the last
+// response, so they can only gate the next request if that request is sent
+// after the last response arrived. Requests sent side by side all see the
+// same stale `remaining`, and requests that all slept until the same reset
+// instant all wake and fire together, while the burst window frees only a
+// slot or two at that instant. Both turn into bursts of 429s.
 export class MetronClient {
   /** @param {MetronClientOptions} options */
   constructor({
@@ -93,6 +101,15 @@ export class MetronClient {
     if (rateLimitStatus) {
       this.rateLimiter.restore(rateLimitStatus);
     }
+    // Settles when the last request queued so far has finished sending; see `_takeTurn()`.
+    /** @private @type {Promise<void>} */
+    this._queueTail = Promise.resolve();
+    // When the last 429's `Retry-After` runs out (ms since the epoch); nothing is sent before then.
+    /** @private */
+    this._retryAt = 0;
+    // Whether the latest response was a 429. Its `Retry-After` then decides the wait, not the counters.
+    /** @private */
+    this._lastResponseThrottled = false;
 
     const resources = buildResources(this);
     this.arc = /** @type {ArcApi} */ (resources.arc);
@@ -158,11 +175,6 @@ export class MetronClient {
     }
   }
 
-  // Proactive throttling only applies before the *first* attempt at a
-  // request. Once a 429 has actually been hit, the server's Retry-After
-  // value is the authoritative wait time; re-running the proactive check
-  // on retry would double up against still-stale counter state and can
-  // massively over-sleep, so retries go straight to another fetch.
   /**
    * @private
    * @param {string} urlString
@@ -171,73 +183,136 @@ export class MetronClient {
    */
   async _requestUrl(urlString, options = {}) {
     const { signal } = options;
-    await this._waitIfThrottled(urlString, signal);
+    const endTurn = await this._takeTurn(signal);
+    try {
+      for (let attempt = 0; ; attempt += 1) {
+        await this._waitBeforeSending(urlString, attempt, signal);
 
-    for (let attempt = 0; ; attempt += 1) {
-      const response = await fetch(urlString, {
-        headers: {
-          Authorization: `Bearer ${this.token}`,
-          Accept: 'application/json',
-          'User-Agent': this.userAgent,
-        },
-        signal,
-      });
+        const response = await fetch(urlString, {
+          headers: {
+            Authorization: `Bearer ${this.token}`,
+            Accept: 'application/json',
+            'User-Agent': this.userAgent,
+          },
+          signal,
+        });
 
-      this.rateLimiter.update(response.headers);
-      if (this.onResponse) {
-        await abortable(Promise.resolve(this.onResponse({ url: urlString, response: response.clone(), attempt })), signal);
-      }
+        this.rateLimiter.update(response.headers);
+        const throttled = response.status === 429;
+        const retryAfter = throttled ? Number(response.headers.get('retry-after')) || undefined : undefined;
+        this._lastResponseThrottled = throttled;
+        if (throttled) {
+          // Applies to the whole client, not just this request: whatever is sent
+          // next, a retry or another caller's request, waits it out first.
+          this._retryAt = Date.now() + (retryAfter ?? 1) * 1000;
+        } else {
+          // The counters are up to date again, so the next request can be
+          // checked against them. A 429 keeps the turn for its retries.
+          endTurn();
+        }
 
-      if (response.status === 429) {
-        if (attempt >= this.maxRetries) {
-          const retryAfter = Number(response.headers.get('retry-after')) || undefined;
-          throw new MetronRateLimitError('Metron API rate limit exceeded and max retries reached', {
+        if (this.onResponse) {
+          await abortable(Promise.resolve(this.onResponse({ url: urlString, response: response.clone(), attempt })), signal);
+        }
+
+        if (throttled) {
+          if (attempt >= this.maxRetries) {
+            throw new MetronRateLimitError('Metron API rate limit exceeded and max retries reached', {
+              status: response.status,
+              body: await safeParseBody(response),
+              url: urlString,
+              retryAfter,
+              limitType: this.rateLimiter.exhaustedLimitType(),
+            });
+          }
+          // Release the unread 429 body now rather than holding its connection
+          // and buffer through the wait until garbage collection gets to it.
+          // Not awaited: on Node's fetch, cancelling one side of a `clone()`d
+          // body (and there is one whenever `onResponse` is set) returns a
+          // promise that never settles unless the other side is read.
+          response.body?.cancel().catch(() => {});
+          continue;
+        }
+
+        if (!response.ok) {
+          throw new MetronApiError(`Metron API request failed with status ${response.status}`, {
             status: response.status,
             body: await safeParseBody(response),
             url: urlString,
-            retryAfter,
-            limitType: this.rateLimiter.exhaustedLimitType(),
           });
         }
-        const retryAfterSeconds = Number(response.headers.get('retry-after')) || 1;
-        const waitMs = retryAfterSeconds * 1000;
-        // Release the unread 429 body now rather than holding its connection
-        // and buffer through the wait until garbage collection gets to it.
-        // Not awaited: on Node's fetch, cancelling one side of a `clone()`d
-        // body (and there is one whenever `onResponse` is set) returns a
-        // promise that never settles unless the other side is read.
-        response.body?.cancel().catch(() => {});
-        this._notifyThrottle({ reason: 'retry', waitMs, url: urlString, attempt, limitType: this.rateLimiter.exhaustedLimitType() });
-        await sleep(waitMs, signal);
-        continue;
-      }
 
-      if (!response.ok) {
-        throw new MetronApiError(`Metron API request failed with status ${response.status}`, {
-          status: response.status,
-          body: await safeParseBody(response),
-          url: urlString,
-        });
+        return response.json();
       }
-
-      return response.json();
+    } finally {
+      endTurn();
     }
   }
 
   /**
+   * Waits until every request queued on this client before this one has been
+   * sent and answered, then returns a function that lets the next one go.
+   * The function may be called more than once. Aborting `signal` while
+   * waiting takes this request out of the queue without holding up the ones
+   * behind it.
+   * @private
+   * @param {AbortSignal} [signal]
+   * @returns {Promise<() => void>}
+   */
+  async _takeTurn(signal) {
+    const previous = this._queueTail;
+    /** @type {() => void} */
+    let endTurn = () => {};
+    const ended = new Promise((resolve) => {
+      endTurn = () => resolve(undefined);
+    });
+    // The next request waits for `previous` as well as this turn, so ending
+    // this turn early (on an abort) can never let it overtake `previous`.
+    this._queueTail = previous.then(() => ended);
+    try {
+      await abortable(previous, signal);
+    } catch (err) {
+      endTurn();
+      throw err;
+    }
+    return endTurn;
+  }
+
+  /**
+   * Sleeps for as long as the latest response says to before sending. Runs
+   * before every attempt, retries included, and only once this request has
+   * its turn, so it always reads the counters the previous response left.
+   * After a 429, its `Retry-After` alone decides the wait: the server says
+   * exactly when to try again, and the counters' reset time can lie further
+   * out than that. Otherwise the wait is the counters' (with `autoThrottle`),
+   * or what is left of an earlier 429's `Retry-After` if that is longer.
    * @private
    * @param {string} urlString
+   * @param {number} attempt
    * @param {AbortSignal} [signal]
    */
-  async _waitIfThrottled(urlString, signal) {
-    if (!this.autoThrottle) return;
-    const { wait, kind } = this.rateLimiter.msUntilAvailable();
-    if (wait > 0) {
+  async _waitBeforeSending(urlString, attempt, signal) {
+    const now = Date.now();
+    let waitMs = Math.max(0, this._retryAt - now);
+    let limitType = this.rateLimiter.exhaustedLimitType(now);
+    if (this.autoThrottle && !this._lastResponseThrottled) {
+      const { wait, kind } = this.rateLimiter.msUntilAvailable(now);
       // Small buffer past the reset instant to avoid clock-skew edge cases.
-      const waitMs = wait + 250;
-      this._notifyThrottle({ reason: 'proactive', waitMs, url: urlString, limitType: kind });
-      await sleep(waitMs, signal);
+      if (wait > 0 && wait + 250 > waitMs) {
+        waitMs = wait + 250;
+        limitType = kind;
+      }
     }
+    if (waitMs <= 0) {
+      signal?.throwIfAborted();
+      return;
+    }
+    if (attempt > 0) {
+      this._notifyThrottle({ reason: 'retry', waitMs, url: urlString, attempt: attempt - 1, limitType });
+    } else {
+      this._notifyThrottle({ reason: 'proactive', waitMs, url: urlString, limitType });
+    }
+    await sleep(waitMs, signal);
   }
 
   // `onThrottle` is purely informational, so a broken hook must not fail a

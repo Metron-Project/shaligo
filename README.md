@@ -69,7 +69,11 @@ Each has an `*All()` variant (`arc.issueListAll(arcId)`, etc.) that pages throug
 
 Metron enforces two independent counters per token: a short **burst** window and a longer **sustained** window. The actual limits vary by account (e.g. supporters get elevated sustained limits) and may change, so they're never hardcoded — `MetronClient` reads the live values from the `X-RateLimit-*` response headers on every request and, by default, pauses proactively before a request would exceed whichever counter is closer to its reset — sustained is checked first since it's slower to recover.
 
-If a request still comes back `429`, the client honors the `Retry-After` header exactly and retries (up to `maxRetries`, default `3`) before giving up.
+If a request still comes back `429`, the client honors the `Retry-After` header exactly and retries (up to `maxRetries`, default `3`) before giving up. That wait applies to the whole client: nothing else it sends goes out before `Retry-After` has passed, including requests made after the one that got the `429` gave up.
+
+A client sends one request at a time, so it is safe to share between concurrent callers (`Promise.all`, parallel jobs). Requests made while another is in flight are queued, and each one checks the counters left by the response before it, waiting first if they are exhausted. Without that, requests sent side by side would all act on the same out-of-date counters, and requests waiting for the same reset would all fire the moment it passed. For the same reason, use one client per token rather than several: separate clients can't see each other's requests.
+
+`autoThrottle: false` turns off only the counter-based wait. Requests are still queued, and a `429`'s `Retry-After` is still waited out.
 
 ```js
 const client = new MetronClient({
@@ -131,7 +135,7 @@ await savePersistedRateLimitStatus(client.getRateLimitStatus());
 
 ### Cancelling a request
 
-Every method that talks to the network (`request()`, `paginate()`, and every resource's `list()`/`get()`/`*List()`/`*All()`) takes an `AbortSignal` as its last argument. This cancels the underlying `fetch`, but just as importantly it also cuts short a proactive throttle wait or a 429 retry wait, either of which can otherwise run for minutes:
+Every method that talks to the network (`request()`, `paginate()`, and every resource's `list()`/`get()`/`*List()`/`*All()`) takes an `AbortSignal` as its last argument. This cancels the underlying `fetch`, but just as importantly it also cuts short a proactive throttle wait, a 429 retry wait, or the wait for requests queued ahead of it on the same client, any of which can otherwise run for minutes:
 
 ```js
 const controller = new AbortController();
