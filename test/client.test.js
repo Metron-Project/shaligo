@@ -6,6 +6,12 @@ import { startServer, rateLimitHeaders, sendJson } from './helpers/server.js';
 let ctx;
 let flakyCalls = 0;
 let always429Calls = 0;
+let slowInFlight = 0;
+let slowMaxInFlight = 0;
+// `/api/limited/` admits one request per second, like a burst window with a
+// single slot, and 429s anything sent before that slot frees.
+let limitedFreeAt = 0;
+let limited429s = 0;
 
 before(async () => {
   ctx = await startServer((req, res, url) => {
@@ -52,6 +58,30 @@ before(async () => {
     if (url.pathname === '/api/always429/') {
       always429Calls += 1;
       sendJson(res, 429, { detail: 'Throttled' }, { ...rateLimitHeaders({ burstRemaining: 0 }), 'Retry-After': '1' });
+      return;
+    }
+
+    if (url.pathname === '/api/slow/') {
+      slowInFlight += 1;
+      slowMaxInFlight = Math.max(slowMaxInFlight, slowInFlight);
+      setTimeout(() => {
+        slowInFlight -= 1;
+        sendJson(res, 200, { count: 0, next: null, previous: null, results: [] }, rateLimitHeaders());
+      }, 30);
+      return;
+    }
+
+    if (url.pathname === '/api/limited/') {
+      const now = Date.now();
+      if (now < limitedFreeAt) {
+        limited429s += 1;
+        const headers = rateLimitHeaders({ burstRemaining: 0, burstResetIn: Math.ceil(limitedFreeAt / 1000) - Math.floor(now / 1000) });
+        sendJson(res, 429, { detail: 'Throttled' }, { ...headers, 'Retry-After': String(Math.ceil((limitedFreeAt - now) / 1000)) });
+        return;
+      }
+      limitedFreeAt = now + 1000;
+      const headers = rateLimitHeaders({ burstRemaining: 0, burstResetIn: Math.ceil(limitedFreeAt / 1000) - Math.floor(now / 1000) });
+      sendJson(res, 200, { count: 0, next: null, previous: null, results: [] }, headers);
       return;
     }
 
@@ -314,4 +344,50 @@ test('non-2xx responses throw MetronApiError with status and body', async () => 
       return true;
     },
   );
+});
+
+test('concurrent requests on one client are sent one at a time', async () => {
+  const client = new MetronClient({ token: 't', baseUrl: ctx.baseUrl });
+  slowInFlight = 0;
+  slowMaxInFlight = 0;
+  await Promise.all(Array.from({ length: 5 }, () => client.request('/api/slow/')));
+  assert.equal(slowMaxInFlight, 1);
+});
+
+test('concurrent requests against an exhausted counter each wait their turn instead of all firing at the reset', async () => {
+  const calls = [];
+  const client = new MetronClient({ token: 't', baseUrl: ctx.baseUrl, onThrottle: (info) => calls.push(info) });
+  limitedFreeAt = 0;
+  limited429s = 0;
+  await Promise.all(Array.from({ length: 3 }, () => client.request('/api/limited/')));
+  assert.equal(limited429s, 0);
+  assert.ok(calls.every((call) => call.reason === 'proactive'));
+});
+
+test("a 429's Retry-After holds back the client's next request, even after the 429'd request gave up", async () => {
+  const client = new MetronClient({ token: 't', baseUrl: ctx.baseUrl, maxRetries: 0 });
+  await assert.rejects(() => client.request('/api/always429/'), MetronRateLimitError);
+  const start = Date.now();
+  await client.request('/api/retrieve/5/');
+  const elapsed = Date.now() - start;
+  // Retry-After is 1s; the 429's counters say the burst window resets in 60s, which must not be waited for.
+  assert.ok(elapsed >= 900 && elapsed < 5000, `expected a ~1s Retry-After wait, got ${elapsed}ms`);
+});
+
+test('a request aborted while queued leaves the queue without holding up the requests behind it', async () => {
+  const client = new MetronClient({
+    token: 't',
+    baseUrl: ctx.baseUrl,
+    rateLimitStatus: { burst: { limit: 20, remaining: 0, resetAt: new Date(Date.now() + 1000) }, sustained: null },
+  });
+  const first = client.request('/api/retrieve/5/');
+  const controller = new AbortController();
+  const aborted = client.request('/api/retrieve/5/', {}, { signal: controller.signal });
+  const last = client.request('/api/retrieve/5/');
+  setTimeout(() => controller.abort(), 100);
+  const start = Date.now();
+  await assert.rejects(aborted, { name: 'AbortError' });
+  assert.ok(Date.now() - start < 500, 'expected the queued request to reject as soon as it was aborted');
+  assert.deepEqual(await first, { id: 5, name: 'Five' });
+  assert.deepEqual(await last, { id: 5, name: 'Five' });
 });
